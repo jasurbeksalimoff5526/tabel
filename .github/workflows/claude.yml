@@ -39,4 +39,4 @@ jobs:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
           # Model va balansni himoyalash uchun maksimal qadamlar soni
-          claude_args: "--model claude-sonnet-5 --max-turns 25"
+          claude_args: "--model claude-sonnet-5 --max-turns 50"
