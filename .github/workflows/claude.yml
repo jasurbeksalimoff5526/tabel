@@ -33,9 +33,10 @@ jobs:
         env:
           ANTHROPIC_BASE_URL: https://api.mwapi.dev
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_MODEL: claude-sonnet-5
+          CLAUDE_CODE_SUBAGENT_MODEL: claude-sonnet-5
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          model: claude-sonnet-5
-          # Balansni himoyalash uchun maksimal qadamlar soni
-          claude_args: "--max-turns 10"
+          # Model va balansni himoyalash uchun maksimal qadamlar soni
+          claude_args: "--model claude-sonnet-5 --max-turns 25"
