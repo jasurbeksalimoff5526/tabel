@@ -1,0 +1,59 @@
+name: Gemini CLI Agent
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  issues:
+    types: [opened]
+
+jobs:
+  gemini:
+    # Xavfsizlik: faqat repozitoriy egasi (OWNER) @gemini-cli chaqirganda ishlaydi
+    if: |
+      (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@gemini-cli') && github.event.comment.author_association == 'OWNER') ||
+      (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@gemini-cli') && github.event.comment.author_association == 'OWNER') ||
+      (github.event_name == 'issues' && contains(github.event.issue.body, '@gemini-cli') && github.event.issue.author_association == 'OWNER')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare git and task context
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          TASK_BODY: ${{ github.event_name == 'issues' && github.event.issue.body || github.event.comment.body }}
+        run: |
+          git config user.name "gemini-cli[bot]"
+          git config user.email "gemini-cli[bot]@users.noreply.github.com"
+          cat << 'EOF' > /tmp/gemini_task.md
+          Issue #${ISSUE_NUMBER}: ${ISSUE_TITLE}
+          EOF
+          printf "\n%s\n" "$TASK_BODY" >> /tmp/gemini_task.md
+
+      - name: Run Gemini CLI
+        uses: google-github-actions/run-gemini-cli@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          settings: |-
+            {
+              "maxSessionTurns": 50
+            }
+          prompt: |-
+            Read `GEMINI.md` and `/tmp/gemini_task.md` first.
+            Execute the requested task strictly within the stated scope.
+            Create a new git branch named `gemini/issue-${ISSUE_NUMBER}`, commit all changes cleanly, push the branch to origin, and open a Pull Request using `gh pr create --fill` (or post the branch/PR link and a concise diff summary as a comment on issue #${ISSUE_NUMBER} using `gh issue comment`).
+            Do NOT commit `.gemini/` or temporary files.
+            
