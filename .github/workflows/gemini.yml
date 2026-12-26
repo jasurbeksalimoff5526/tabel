@@ -27,18 +27,36 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Prepare git and task context
+      - name: Prepare git, trust folder, and task context
         env:
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
-          TASK_BODY: ${{ github.event_name == 'issues' && github.event.issue.body || github.event.comment.body }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
           git config user.name "gemini-cli[bot]"
           git config user.email "gemini-cli[bot]@users.noreply.github.com"
-          cat << 'EOF' > /tmp/gemini_task.md
-          Issue #${ISSUE_NUMBER}: ${ISSUE_TITLE}
+
+          mkdir -p ~/.gemini .gemini
+          cat <<EOF > ~/.gemini/trustedFolders.json
+          {
+            "${GITHUB_WORKSPACE}": "TRUST_FOLDER"
+          }
           EOF
-          printf "\n%s\n" "$TASK_BODY" >> /tmp/gemini_task.md
+          cat <<'EOF' > ~/.gemini/settings.json
+          {
+            "security": {
+              "folderTrust": {
+                "enabled": false
+              }
+            }
+          }
+          EOF
+
+          printf "Issue #%s: %s\n\n%s\n" "$ISSUE_NUMBER" "$ISSUE_TITLE" "$ISSUE_BODY" > .gemini/task.md
+          if [ -n "$COMMENT_BODY" ]; then
+            printf "\n---\nLatest comment:\n%s\n" "$COMMENT_BODY" >> .gemini/task.md
+          fi
 
       - name: Run Gemini CLI
         uses: google-github-actions/run-gemini-cli@v0
@@ -49,11 +67,15 @@ jobs:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
           settings: |-
             {
-              "maxSessionTurns": 50
+              "maxSessionTurns": 35,
+              "security": {
+                "folderTrust": {
+                  "enabled": false
+                }
+              }
             }
           prompt: |-
-            Read `GEMINI.md` and `/tmp/gemini_task.md` first.
+            Read `GEMINI.md` and `.gemini/task.md` first.
             Execute the requested task strictly within the stated scope.
-            Create a new git branch named `gemini/issue-${ISSUE_NUMBER}`, commit all changes cleanly, push the branch to origin, and open a Pull Request using `gh pr create --fill` (or post the branch/PR link and a concise diff summary as a comment on issue #${ISSUE_NUMBER} using `gh issue comment`).
-            Do NOT commit `.gemini/` or temporary files.
+            Create a new git branch named `gemini/issue-${{ github.event.issue.number }}`, commit all changes cleanly (do NOT commit `.gemini/` or temporary files), push the branch to origin, and open a Pull Request using `gh pr create --fill` (or post the branch/PR link and a concise diff summary as a comment on issue #${{ github.event.issue.number }} using `gh issue comment`).
             
