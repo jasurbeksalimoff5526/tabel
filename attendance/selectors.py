@@ -12,6 +12,7 @@ def get_attendance_queryset():
             "employee__team",
             "employee__position",
             "shift_assignment",
+            "supersedes",
             "shift_type",
         ).prefetch_related("day_segments")
     )
@@ -47,6 +48,10 @@ def get_employee_segments_for_period(employee, date_from, date_to):
         attendance_record__employee=employee,
         attendance_record__status=AttendanceRecord.Status.APPROVED,
         segment_date__range=(date_from, date_to),
+    ).exclude(
+        attendance_record__superseded_by__status__in=[
+            AttendanceRecord.Status.APPROVED, AttendanceRecord.Status.LOCKED,
+        ],
     ).select_related(
         "attendance_record",
         "attendance_record__shift_type",

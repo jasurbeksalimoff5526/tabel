@@ -3,6 +3,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
 from django.db import transaction
+from django.db.models import Q
 
 from schedules.selectors import get_day_type
 
@@ -308,6 +309,26 @@ def _validate_no_active_absence(*, employee, check_in, check_out):
         )
 
 
+def _validate_unique_check_in(*, employee, work_date, check_in, exclude_ids=()):
+    records = AttendanceRecord.objects.filter(
+        employee=employee, work_date=work_date, check_in=check_in
+    )
+    if exclude_ids:
+        records = records.exclude(pk__in=exclude_ids)
+    if records.exists():
+        raise AttendanceValidationError(
+            "An attendance record already exists for this check-in.", field="check_in"
+        )
+
+
+def _attendance_lineage_ids(record):
+    ids = []
+    while record is not None and record.pk not in ids:
+        ids.append(record.pk)
+        record = record.supersedes
+    return ids
+
+
 def _apply_calculation(attendance_record, calculation):
     attendance_record.break_hours = calculation["break_hours"]
     attendance_record.worked_hours = calculation["worked_hours"]
@@ -347,6 +368,7 @@ def record_attendance(
     break_hours=None,
     status=AttendanceRecord.Status.DRAFT,
     notes="",
+    supersedes=None,
 ):
     _validate_work_date(employee=employee, work_date=work_date)
     _validate_check_times(
@@ -365,6 +387,10 @@ def record_attendance(
         check_in=check_in,
         check_out=check_out,
     )
+    _validate_unique_check_in(
+        employee=employee, work_date=work_date, check_in=check_in,
+        exclude_ids=_attendance_lineage_ids(supersedes),
+    )
     effective_break = _resolve_break_hours(
         employee=employee,
         shift_type=shift_type,
@@ -382,6 +408,7 @@ def record_attendance(
         break_hours=effective_break,
         status=status,
         notes=notes,
+        supersedes=supersedes,
     )
     calculation = calculate_attendance_hours(attendance_record)
     _apply_calculation(attendance_record, calculation)
@@ -413,6 +440,10 @@ def update_attendance(attendance_record, **fields):
         raise AttendanceValidationError("Calculated attendance fields cannot be set.")
 
     employee = fields.get("employee", attendance_record.employee)
+    if attendance_record.supersedes_id and employee.pk != attendance_record.employee_id:
+        raise AttendanceValidationError(
+            "A correction cannot change the employee.", field="employee"
+        )
     shift_type = fields.get("shift_type", attendance_record.shift_type)
     work_date = fields.get("work_date", attendance_record.work_date)
     check_in = fields.get("check_in", attendance_record.check_in)
@@ -436,6 +467,10 @@ def update_attendance(attendance_record, **fields):
         employee=employee,
         check_in=check_in,
         check_out=check_out,
+    )
+    _validate_unique_check_in(
+        employee=employee, work_date=work_date, check_in=check_in,
+        exclude_ids=_attendance_lineage_ids(attendance_record),
     )
     if "break_hours" in fields:
         requested_break = fields["break_hours"]
@@ -463,6 +498,30 @@ def update_attendance(attendance_record, **fields):
     attendance_record.save()
     _replace_day_segments(attendance_record, calculation["segments"])
     return attendance_record
+
+
+@transaction.atomic
+def correct_attendance(attendance_record, **fields):
+    original = AttendanceRecord.objects.select_for_update().get(pk=attendance_record.pk)
+    if original.status not in {AttendanceRecord.Status.APPROVED, AttendanceRecord.Status.LOCKED}:
+        raise AttendanceValidationError("Only approved or locked attendance can be corrected.")
+    if AttendanceRecord.objects.filter(supersedes=original).exists():
+        raise AttendanceValidationError("This attendance already has a correction.")
+    if fields.get("employee", original.employee) != original.employee:
+        raise AttendanceValidationError("A correction cannot change the employee.", field="employee")
+    values = {
+        "employee": original.employee,
+        "shift_type": original.shift_type,
+        "shift_assignment": original.shift_assignment,
+        "work_date": original.work_date,
+        "check_in": original.check_in,
+        "check_out": original.check_out,
+        "break_hours": original.break_hours,
+        "notes": original.notes,
+    }
+    values.update(fields)
+    values["status"] = AttendanceRecord.Status.DRAFT
+    return record_attendance(**values, supersedes=original)
 
 
 def _validate_absence_window(*, employee, start_date, end_date):
@@ -506,6 +565,20 @@ def _validate_absence_overlap(*, employee, start_date, end_date, exclude_pk=None
         )
 
 
+def _validate_no_attendance(*, employee, start_date, end_date):
+    if AttendanceRecord.objects.filter(employee=employee).filter(
+        Q(work_date__range=(start_date, end_date))
+        | Q(day_segments__segment_date__range=(start_date, end_date))
+    ).exclude(
+        superseded_by__status__in=[
+            AttendanceRecord.Status.APPROVED, AttendanceRecord.Status.LOCKED,
+        ],
+    ).exists():
+        raise AttendanceValidationError(
+            "Absence conflicts with an attendance record.", field="start_date"
+        )
+
+
 @transaction.atomic
 def create_absence(
     *,
@@ -523,6 +596,7 @@ def create_absence(
         end_date=end_date,
     )
     if _is_active_absence_status(status):
+        _validate_no_attendance(employee=employee, start_date=start_date, end_date=end_date)
         _validate_absence_overlap(
             employee=employee,
             start_date=start_date,
@@ -559,6 +633,7 @@ def update_absence(absence_record, **fields):
         start_date=start_date,
         end_date=end_date,
     )
+    _validate_no_attendance(employee=employee, start_date=start_date, end_date=end_date)
     _validate_absence_overlap(
         employee=employee,
         start_date=start_date,
@@ -603,3 +678,19 @@ def cancel_absence(absence_record):
     absence_record.status = AbsenceRecord.Status.CANCELLED
     absence_record.save(update_fields=["status", "updated_at"])
     return absence_record
+
+
+@transaction.atomic
+def delete_attendance(attendance_record):
+    record = AttendanceRecord.objects.select_for_update().get(pk=attendance_record.pk)
+    if record.status in {AttendanceRecord.Status.APPROVED, AttendanceRecord.Status.LOCKED}:
+        raise AttendanceValidationError("Approved or locked attendance records cannot be deleted.")
+    record.delete()
+
+
+@transaction.atomic
+def delete_absence(absence_record):
+    record = AbsenceRecord.objects.select_for_update().get(pk=absence_record.pk)
+    if record.status != AbsenceRecord.Status.PENDING:
+        raise AttendanceValidationError("Only pending absences can be deleted.")
+    record.delete()

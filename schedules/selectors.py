@@ -1,5 +1,18 @@
+from datetime import timedelta
+
 from .models import CalendarDay, ShiftAssignment
 from employees.selectors import is_manager_or_admin
+
+
+def get_calendar_day_queryset():
+    return CalendarDay.objects.all()
+
+
+def is_pre_holiday_date(calendar_date):
+    days = get_calendar_day_queryset().filter(is_active=True)
+    return days.filter(date=calendar_date, is_pre_holiday=True).exists() or days.filter(
+        date=calendar_date + timedelta(days=1), day_type=CalendarDay.DayType.HOLIDAY
+    ).exists()
 
 
 def get_day_type(calendar_date):

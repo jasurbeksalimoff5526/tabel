@@ -16,6 +16,10 @@ class AttendanceRecord(models.Model):
         on_delete=models.PROTECT,
         related_name="attendance_records",
     )
+    supersedes = models.OneToOneField(
+        "self", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="superseded_by",
+    )
     shift_assignment = models.ForeignKey(
         "schedules.ShiftAssignment",
         on_delete=models.SET_NULL,
@@ -81,6 +85,7 @@ class AttendanceRecord(models.Model):
             ),
             models.UniqueConstraint(
                 fields=["employee", "work_date", "check_in"],
+                condition=models.Q(supersedes__isnull=True),
                 name="attendance_employee_date_checkin_unique",
             ),
         ]
