@@ -4,6 +4,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
 from django.db import transaction
+from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 
 from attendance.models import AbsenceRecord
@@ -190,6 +191,17 @@ def update_norm_period(norm_period, **fields):
     norm_period.norm_hours = norm_hours
     norm_period.save()
     return norm_period
+
+
+@transaction.atomic
+def delete_norm_period(norm_period):
+    norm_period = NormPeriod.objects.select_for_update().get(pk=norm_period.pk)
+    if norm_period.applied_work_hour_summaries.exists():
+        raise WorkHoursValidationError("A norm period referenced by a summary cannot be deleted.")
+    try:
+        norm_period.delete()
+    except ProtectedError as exc:
+        raise WorkHoursValidationError("This norm period is in use.") from exc
 
 
 def _employment_period(employee, period_start, period_end):
@@ -557,7 +569,7 @@ def _apply_adjustment_totals(work_hours, adjustment=None):
     deducted_night = ZERO_HOURS
     deducted_holiday = ZERO_HOURS
     night_deducted = False
-    unabsorbed = ZERO_HOURS
+    unabsorbed = work_hours.excess_hours
     if adjustment is not None:
         for line in adjustment.lines.all():
             deducted_total = _hours(deducted_total + line.deducted_hours)
@@ -613,11 +625,47 @@ def create_employee_work_hours(*, employee, period_start, period_end):
         raise WorkHoursValidationError(
             "Period end cannot be earlier than period start.", field="period_end"
         )
+    if EmployeeWorkHours.objects.filter(
+        employee=employee, period_start=period_start, period_end=period_end
+    ).exists():
+        raise WorkHoursValidationError("A summary already exists for this employee and period.")
     return EmployeeWorkHours.objects.create(
         employee=employee,
         period_start=period_start,
         period_end=period_end,
     )
+
+
+@transaction.atomic
+def update_employee_work_hours(work_hours, **fields):
+    work_hours = EmployeeWorkHours.objects.select_for_update().get(pk=work_hours.pk)
+    if work_hours.status != EmployeeWorkHours.Status.DRAFT:
+        raise WorkHoursValidationError("Only draft summaries can be edited.")
+    employee = fields.get("employee", work_hours.employee)
+    start = fields.get("period_start", work_hours.period_start)
+    end = fields.get("period_end", work_hours.period_end)
+    if end < start:
+        raise WorkHoursValidationError(
+            "Period end cannot be earlier than period start.", field="period_end"
+        )
+    if EmployeeWorkHours.objects.filter(
+        employee=employee, period_start=start, period_end=end
+    ).exclude(pk=work_hours.pk).exists():
+        raise WorkHoursValidationError("A summary already exists for this employee and period.")
+    for field in ("employee", "period_start", "period_end"):
+        if field in fields:
+            setattr(work_hours, field, fields[field])
+    work_hours.save()
+    work_hours.refresh_from_db()
+    return work_hours
+
+
+@transaction.atomic
+def delete_employee_work_hours(work_hours):
+    work_hours = EmployeeWorkHours.objects.select_for_update().get(pk=work_hours.pk)
+    if work_hours.status != EmployeeWorkHours.Status.DRAFT:
+        raise WorkHoursValidationError("Only draft summaries can be deleted.")
+    work_hours.delete()
 
 
 @transaction.atomic
@@ -633,9 +681,9 @@ def recalculate_employee_work_hours(
     ).get(pk=employee_work_hours.pk)
     _ensure_recalculable(work_hours)
     min_retained_hours = _hours(min_retained_hours)
-    if min_retained_hours < ZERO_HOURS:
+    if min_retained_hours <= ZERO_HOURS:
         raise WorkHoursValidationError(
-            "Minimum retained hours cannot be negative.", field="min_retained_hours"
+            "Minimum retained hours must be positive.", field="min_retained_hours"
         )
     norm_metrics = calculate_individual_norm(
         work_hours.employee,
@@ -708,6 +756,7 @@ def recalculate_employee_work_hours(
         _replace_adjustment_lines(adjustment, deductions, segments)
         _apply_adjustment_totals(work_hours, adjustment)
     work_hours.save()
+    work_hours.refresh_from_db()
     return work_hours
 
 
@@ -753,6 +802,33 @@ def recalculate_work_hours_batch(
     ]
 
 
+@transaction.atomic
+def create_auto_norm_adjustment(work_hours, *, min_retained_hours=Decimal("1.00")):
+    work_hours = EmployeeWorkHours.objects.select_for_update().get(pk=work_hours.pk)
+    if work_hours.status != EmployeeWorkHours.Status.CALCULATED:
+        raise WorkHoursValidationError("Only calculated summaries can receive adjustments.")
+    _get_editable_adjustment(work_hours)
+    if work_hours.excess_hours <= ZERO_HOURS:
+        raise WorkHoursValidationError("There are no excess hours to adjust.")
+    work_hours = recalculate_employee_work_hours(
+        work_hours, min_retained_hours=min_retained_hours
+    )
+    if work_hours.excess_hours <= ZERO_HOURS:
+        raise WorkHoursValidationError("There are no excess hours to adjust.")
+    return NormAdjustment.objects.get(work_hours=work_hours)
+
+
+@transaction.atomic
+def delete_norm_adjustment(adjustment):
+    adjustment = NormAdjustment.objects.select_for_update().get(pk=adjustment.pk)
+    work_hours = EmployeeWorkHours.objects.select_for_update().get(pk=adjustment.work_hours_id)
+    if adjustment.status != NormAdjustment.Status.DRAFT or work_hours.status != EmployeeWorkHours.Status.CALCULATED:
+        raise WorkHoursValidationError("Only draft adjustments on calculated summaries can be deleted.")
+    adjustment.delete()
+    _apply_adjustment_totals(work_hours)
+    work_hours.save()
+
+
 def _normalize_manual_deductions(deductions):
     if isinstance(deductions, dict):
         return list(deductions.items())
@@ -777,9 +853,9 @@ def set_manual_norm_adjustment(
             "Only calculated work-hour summaries can receive adjustments."
         )
     min_retained_hours = _hours(min_retained_hours)
-    if min_retained_hours < ZERO_HOURS:
+    if min_retained_hours <= ZERO_HOURS:
         raise WorkHoursValidationError(
-            "Minimum retained hours cannot be negative.", field="min_retained_hours"
+            "Minimum retained hours must be positive.", field="min_retained_hours"
         )
     segments = list(
         get_employee_segments_for_period(

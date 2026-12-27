@@ -51,7 +51,7 @@ def get_norm_adjustment_queryset():
         "work_hours__employee",
         "work_hours__employee__user",
         "applied_by",
-    ).prefetch_related("lines")
+    ).prefetch_related("lines").order_by("-created_at", "-id")
 
 
 def scope_norm_adjustment_queryset(user, queryset=None):
