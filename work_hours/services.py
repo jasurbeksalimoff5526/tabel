@@ -674,7 +674,7 @@ def recalculate_employee_work_hours(
     *,
     min_retained_hours=Decimal("1.00"),
 ):
-    work_hours = EmployeeWorkHours.objects.select_for_update().select_related(
+    work_hours = EmployeeWorkHours.objects.select_for_update(of=("self",)).select_related(
         "employee",
         "employee__department",
         "employee__team",
